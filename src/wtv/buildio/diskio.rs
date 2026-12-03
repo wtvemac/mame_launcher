@@ -496,7 +496,11 @@ impl BuildIO for RawDiskIO {
 			collation: collation.unwrap_or(BuildIODataCollation::Raw),
 			size: 0,
 			created: false,
-			file: OpenOptions::new().read(true).write(true).open(file_path.clone())?
+			file: match OpenOptions::new().read(true).write(true).open(file_path.clone()) {
+				Ok(file) => file,
+				// Fallback to read-only mode
+				Err(_) => OpenOptions::new().read(true).open(file_path.clone())?
+			}
 		};
 
 		io.size = io.file.metadata().unwrap().len();
