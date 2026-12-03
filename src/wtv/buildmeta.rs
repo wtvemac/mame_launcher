@@ -355,10 +355,10 @@ impl BuildMeta {
 		}
 	}
 
-	pub fn open_disk(file_path: String, collation: Option<BuildIODataCollation>, calculate_checksums: bool, calculate_signatures: bool) -> Result<BuildMeta, Box<dyn std::error::Error>>  {
+	pub fn open_disk(file_path: String, collation: Option<BuildIODataCollation>, layout: Option<BuildMetaLayout>, calculate_checksums: bool, calculate_signatures: bool) -> Result<BuildMeta, Box<dyn std::error::Error>>  {
 		match DiskIO::open(file_path.clone(), collation) {
 			Ok(srcf) => {
-				BuildMeta::new(srcf, None, calculate_checksums, calculate_signatures)
+				BuildMeta::new(srcf, layout, calculate_checksums, calculate_signatures)
 			},
 			Err(e) => {
 				Err(e)
@@ -389,7 +389,11 @@ impl BuildMeta {
 					let _ = wtv_buildmeta.get_admininfo();
 				}
 
-				forced_layout
+				if forced_layout == BuildMetaLayout::LC2DiskLayout || forced_layout == BuildMetaLayout::WebstarDiskLayout {
+					wtv_buildmeta.get_layout_from_lc2parttable()
+				} else {
+					forced_layout
+				}
 			},
 			_ => wtv_buildmeta.get_layout().unwrap_or(BuildMetaLayout::UnknownLayout)
 		};
@@ -525,6 +529,26 @@ impl BuildMeta {
 		Ok(())
 	}
 
+	fn get_layout_from_lc2parttable(&mut self) -> BuildMetaLayout {
+		let mut partition_count_check = [0x00; 0x04];
+		if self.io.seek(LC2_PARTITION_TABLE_OFFSET + WEBSTART_PART_COUNT_CHECK_OFFSET).is_ok() {
+			let _ = self.io.read(&mut partition_count_check).unwrap_or(0);
+		}
+
+		if u32::from_be_bytes(partition_count_check) >= 2 {
+			let mut partition_type_check = [0x00; 0x04];
+			if self.io.seek(LC2_PARTITION_TABLE_OFFSET + WEBSTART_PART_TYPE_CHECK_OFFSET).is_ok() {
+				let _ = self.io.read(&mut partition_type_check).unwrap_or(0);
+			}
+
+			if u32::from_be_bytes(partition_type_check) == WEBSTART_PART_TYPE_CHECK_VALUE {
+				return BuildMetaLayout::WebstarDiskLayout;
+			}
+		}
+
+		BuildMetaLayout::LC2DiskLayout
+	}
+
 	fn get_layout(&mut self) -> Result<BuildMetaLayout, Box<dyn std::error::Error>> {
 		let file_size = self.io.len().unwrap_or(0);
 		
@@ -556,23 +580,7 @@ impl BuildMeta {
 			let _ = self.io.read(&mut partition_table_check).unwrap_or(0);
 
 			if u32::from_be_bytes(partition_table_check) == PARTITION_TABLE_MAGIC {
-
-				let _ = self.io.seek(LC2_PARTITION_TABLE_OFFSET + WEBSTART_PART_COUNT_CHECK_OFFSET)?;
-				let mut partition_count_check = [0x00; 0x04];
-				let _ = self.io.read(&mut partition_count_check).unwrap_or(0);
-
-				if u32::from_be_bytes(partition_count_check) >= 2 {
-
-					let _ = self.io.seek(LC2_PARTITION_TABLE_OFFSET + WEBSTART_PART_TYPE_CHECK_OFFSET)?;
-					let mut partition_type_check = [0x00; 0x04];
-					let _ = self.io.read(&mut partition_type_check).unwrap_or(0);
-
-					if u32::from_be_bytes(partition_type_check) == WEBSTART_PART_TYPE_CHECK_VALUE {
-						return Ok(BuildMetaLayout::WebstarDiskLayout);
-					}
-				}
-	
-				return Ok(BuildMetaLayout::LC2DiskLayout);
+				return Ok(self.get_layout_from_lc2parttable());
 			}
 		}
 

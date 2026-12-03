@@ -864,7 +864,23 @@ fn get_flash_approms(config: &LauncherConfig, selected_machine: &MAMEMachineNode
 	Ok(approms)
 }
 
-fn populate_approms_from_disk_file(approms: &mut Vec<VerifiableBuildItem>, file_path: String, collation: Option<BuildIODataCollation>, prefix: String, discription: String, is_preset_disk: bool, validate_build_image: bool, is_msntv2: bool)  -> Result<(), Box<dyn std::error::Error>> {
+fn get_disk_collation(selected_box: &str) -> BuildIODataCollation {
+	match selected_box {
+		"msntv2" => BuildIODataCollation::Raw,
+		"wtv2utv" | "wtv2uvd" => BuildIODataCollation::ByteSwapped1632,
+		 _ => BuildIODataCollation::ByteSwapped16
+	}
+}
+
+fn get_disk_layout(selected_box: &str) -> Option<BuildMetaLayout> {
+	match selected_box {
+		"msntv2" => None,
+		"wtv2utv" | "wtv2uvd" => Some(BuildMetaLayout::UTVDiskLayout),
+		 _ => Some(BuildMetaLayout::LC2DiskLayout)
+	}
+}
+
+fn populate_approms_from_disk_file(approms: &mut Vec<VerifiableBuildItem>, file_path: String, collation: Option<BuildIODataCollation>, layout: Option<BuildMetaLayout>, prefix: String, discription: String, is_preset_disk: bool, validate_build_image: bool, is_msntv2: bool)  -> Result<(), Box<dyn std::error::Error>> {
 	let can_revert = match is_preset_disk {
 		true => {
 			let diff_file_path = CompressedHunkDiskIO::find_diff_file(file_path.clone()).unwrap_or("".into());
@@ -874,7 +890,7 @@ fn populate_approms_from_disk_file(approms: &mut Vec<VerifiableBuildItem>, file_
 		_ => false
 	};
 
-	match BuildMeta::open_disk(file_path.clone(), collation, validate_build_image, is_msntv2 && validate_build_image) {
+	match BuildMeta::open_disk(file_path.clone(), collation, layout, validate_build_image, is_msntv2 && validate_build_image) {
 		Ok(build_meta) => {
 			let mut build_index = 0;
 			for buildinfo in build_meta.build_info.iter() {
@@ -956,11 +972,8 @@ fn get_disk_approms(config: &LauncherConfig, selected_machine: &MAMEMachineNode,
 	let mame_executable_path = Paths::resolve_mame_path(config_persistent_paths.mame_path.clone());
 	let mame_directory_path = LauncherConfig::get_parent(mame_executable_path).unwrap_or("".into());
 
-	let disk_collation = match selected_box.as_str() {
-		"msntv2" => BuildIODataCollation::Raw,
-		"wtv2utv" | "wtv2uvd" => BuildIODataCollation::ByteSwapped1632,
-		 _ => BuildIODataCollation::ByteSwapped16
-	};
+	let disk_collation = get_disk_collation(&selected_box);
+	let disk_layout = get_disk_layout(&selected_box);
 
 	let validate_build_image = config.persistent.mame_options.validate_build_image.unwrap_or(true);
 
@@ -976,6 +989,7 @@ fn get_disk_approms(config: &LauncherConfig, selected_machine: &MAMEMachineNode,
 					&mut approms, 
 					preset_img_path, 
 					Some(disk_collation), 
+					disk_layout, 
 					disk_name.clone(), 
 					"From preset ".to_owned() + &disk_file.clone() + " file",
 					true,
@@ -994,6 +1008,7 @@ fn get_disk_approms(config: &LauncherConfig, selected_machine: &MAMEMachineNode,
 			&mut approms, 
 			selected_hdimg_path, 
 			Some(disk_collation), 
+			disk_layout, 
 			APPROM_HDIMG_PREFIX.to_string(), 
 			"From your HDD image file.".into(),
 			false,
@@ -3674,13 +3689,10 @@ fn import_bootrom(source_path: String, ui_weak: slint::Weak<MainWindow>, remove_
 }
 
 fn set_disk_selected_approm(selected_box: &String, file_path: &String, selected_index: u8, validate_build_image: bool) -> Result<(), Box<dyn std::error::Error>> {
-	let disk_collation = match selected_box.as_str() {
-		"msntv2" => BuildIODataCollation::Raw,
-		"wtv2utv" | "wtv2uvd" => BuildIODataCollation::ByteSwapped1632,
-		 _ => BuildIODataCollation::ByteSwapped16
-	};
+	let disk_collation = get_disk_collation(&selected_box);
+	let disk_layout = get_disk_layout(&selected_box);
 
-	match BuildMeta::open_disk(file_path.to_string(), Some(disk_collation), validate_build_image, false) {
+	match BuildMeta::open_disk(file_path.to_string(), Some(disk_collation), disk_layout, validate_build_image, false) {
 		Ok(mut buildmeta) => {
 			if buildmeta.selected_build_index != selected_index {
 				let _ = buildmeta.set_selected_build_index(selected_index);
@@ -3785,7 +3797,7 @@ fn import_msntv2_os(hdimg_path: &String, file_path: &String) -> Result<(), Box<d
 	}
 
 	// IDEA: create the disk image with MBR and FAT partition.
-	let mut hdimg_buildmeta = BuildMeta::open_disk(target_hdimg_path, Some(BuildIODataCollation::Raw), false, false)
+	let mut hdimg_buildmeta = BuildMeta::open_disk(target_hdimg_path, Some(BuildIODataCollation::Raw), None, false, false)
 		.map_err(|_| "Couldn't open disk image")?;
 
 	let msntv2_info = BuildMeta::read_local_msntv2disk_info(dir_path.clone(), false, false, false)
@@ -3820,13 +3832,10 @@ fn import_msntv2_os(hdimg_path: &String, file_path: &String) -> Result<(), Box<d
 }
 
 fn import_disk_approm(selected_box: &String, file_path: &String, source_data: &mut Vec<u8>, validate_build_image: bool) -> Result<(), Box<dyn std::error::Error>> {
-	let disk_collation = match selected_box.as_str() {
-		"msntv2" => BuildIODataCollation::Raw,
-		"wtv2utv" | "wtv2uvd" => BuildIODataCollation::ByteSwapped1632,
-		 _ => BuildIODataCollation::ByteSwapped16
-	};
+	let disk_collation = get_disk_collation(&selected_box);
+	let disk_layout = get_disk_layout(&selected_box);
 
-	match BuildMeta::open_disk(file_path.to_string(), Some(disk_collation), validate_build_image, false) {
+	match BuildMeta::open_disk(file_path.to_string(), Some(disk_collation), disk_layout, validate_build_image, false) {
 		Ok(mut buildmeta) => {
 			let _ = buildmeta.write_build(source_data);
 		},
@@ -4657,7 +4666,7 @@ fn is_disk_image(file_path: &String) -> bool {
 	}
 
 	for collation in [BuildIODataCollation::ByteSwapped16, BuildIODataCollation::ByteSwapped1632, BuildIODataCollation::Raw] {
-		match BuildMeta::open_disk(file_path.clone(), Some(collation), false, false) {
+		match BuildMeta::open_disk(file_path.clone(), Some(collation), None, false, false) {
 			Ok(build_meta) => {
 				match build_meta.layout {
 					BuildMetaLayout::LC2DiskLayout
