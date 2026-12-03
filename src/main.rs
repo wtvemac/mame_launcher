@@ -4434,7 +4434,7 @@ fn start_approm_import(ui_weak: slint::Weak<MainWindow>) -> Result<(), Box<dyn s
 					let rommy_path: String = ui_paths.get_rommy_path().into();
 					let selected_box = ui_mame.get_selected_box().clone().to_string();
 
-					if ui_mame.get_can_choose_hdimg() && is_disk_image(&selected_file_path) {
+					if ui_mame.get_can_choose_hdimg() && is_disk_image(&selected_file_path, &selected_box) {
 						let _ = set_hdimg(ui_weak, selected_file_path);
 					} else if rommy_enabled && selected_box != "msntv2" && !Regex::new(r"\.(o|bin|img)$").unwrap().is_match(&selected_file_path) {
 						let validate_build_image = ui_mame.get_validate_build_image();
@@ -4660,9 +4660,21 @@ fn set_hdimg(ui_weak: slint::Weak<MainWindow>, selected_file_path: String) -> Re
 }
 
 // Users (MattMan atm but I see others) sometimes pick a whole disk image with "Replace Build". Detect that so we can treat it as "Choose Disk Image" instead.
-fn is_disk_image(file_path: &String) -> bool {
+fn is_disk_image(file_path: &String, selected_box: &String) -> bool {
 	if Regex::new(r"(?i)\.(chd|dif)$").unwrap().is_match(file_path.as_str()) {
 		return true;
+	}
+
+	if let Some(disk_layout) = get_disk_layout(selected_box) {
+		let file_size = fs::metadata(file_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+		if let Ok(mut build_meta) = BuildMeta::open_disk(file_path.clone(), Some(get_disk_collation(selected_box)), Some(disk_layout), false, false) {
+			let max_build_size = build_meta.get_selected_build_max_size();
+
+			if max_build_size > 0 && file_size > max_build_size {
+				return true;
+			}
+		}
 	}
 
 	for collation in [BuildIODataCollation::ByteSwapped16, BuildIODataCollation::ByteSwapped1632, BuildIODataCollation::Raw] {
