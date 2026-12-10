@@ -36,7 +36,9 @@ use std::{
 use rand::distr::{Alphanumeric, SampleString};
 use regex_lite::Regex;
 use native_dialog::{DialogBuilder, FileDialogBuilder};
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
+#[cfg(not(target_os = "windows"))]
+use sysinfo::Signal;
 use rodio;
 use serialport;
 use portpicker;
@@ -323,6 +325,8 @@ struct MachineSlotItem {
 	pub slot_name: String,
 	pub slot_type: SlotType
 }
+
+const MAME_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PendingConsoleText {
 	// (if this is from stderr (true/false), "line text")
@@ -6259,6 +6263,92 @@ fn launch_mame(ui_weak: slint::Weak<MainWindow>, drx: Receiver<String>) {
 	disable_loading(&ui_weak);
 }
 
+fn stop_mame_process(mame_pid: u32) {
+	let pid = Pid::from(mame_pid as usize);
+
+	let mut sys = match System::new_all() {
+		Ok(sys) => sys,
+		_ => return
+	};
+
+	if sys.process(pid).is_none() {
+		return;
+	}
+
+	#[cfg(target_os = "windows")]
+	let exit_requested = request_mame_close_windows(mame_pid);
+	#[cfg(not(target_os = "windows"))]
+	let exit_requested = sys.process(pid).and_then(|process| process.kill_with(Signal::Term)).unwrap_or(false);
+
+	if exit_requested {
+		let wait_start = Instant::now();
+		while wait_start.elapsed() < MAME_STOP_TIMEOUT {
+
+			sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+
+			match sys.process(pid) {
+				Some(process) if process.status() != ProcessStatus::Zombie => {},
+				_ => return
+			}
+
+			std::thread::sleep(Duration::from_millis(50));
+		}
+	}
+
+	if let Some(process) = sys.process(pid) {
+		process.kill();
+	}
+}
+
+#[cfg(target_os = "windows")]
+fn request_mame_close_windows(mame_pid: u32) -> bool {
+	use winapi::shared::minwindef::{BOOL, LPARAM, TRUE};
+	use winapi::shared::windef::HWND;
+	use winapi::um::winuser::{EnumChildWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId, WM_CLOSE};
+
+	struct CloseSearch {
+		pid: u32,
+		posted: bool
+	}
+
+	unsafe extern "system" fn post_close(hwnd: HWND, lparam: LPARAM) -> BOOL {
+		let search = unsafe { &mut *(lparam as *mut CloseSearch) };
+
+		let mut window_pid: u32 = 0;
+		unsafe {
+			GetWindowThreadProcessId(hwnd, &mut window_pid)
+		};
+
+		if window_pid == search.pid {
+			let mut class_name = [0u16; 16];
+			let len = unsafe { GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32) };
+			if len > 0 && String::from_utf16_lossy(&class_name[..len as usize]) == "MAME" {
+				if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+					search.posted = true;
+				}
+			}
+		}
+
+		TRUE
+	}
+
+	unsafe extern "system" fn visit_top_level(hwnd: HWND, lparam: LPARAM) -> BOOL {
+		unsafe {
+			post_close(hwnd, lparam);
+			EnumChildWindows(hwnd, Some(post_close), lparam);
+		}
+
+		TRUE
+	}
+
+	let mut search = CloseSearch { pid: mame_pid, posted: false };
+	unsafe { 
+		EnumWindows(Some(visit_top_level), &mut search as *mut CloseSearch as LPARAM)
+	};
+
+	search.posted
+}
+
 fn restart_mame(ui_weak: slint::Weak<MainWindow>, drx: Receiver<String>) {
 	if MAME_RESTART_PENDING.swap(true, Relaxed) {
 		return;
@@ -6270,11 +6360,7 @@ fn restart_mame(ui_weak: slint::Weak<MainWindow>, drx: Receiver<String>) {
 		enable_loading(&ui_weak, "Restarting MAME".into());
 
 		if mame_pid > 0 {
-			if let Ok(sys) = System::new_all() {
-				if let Some(process) = sys.process(Pid::from(mame_pid as usize)) {
-					process.kill();
-				}
-			}
+			stop_mame_process(mame_pid);
 		}
 
 		// Wait for the old MAME thread to stop its services
@@ -6304,12 +6390,8 @@ fn end_mame(ui_weak: slint::Weak<MainWindow>) {
 
 		let _ = std::thread::spawn(move || {
 			enable_loading(&ui_weak, "Closing MAME".into());
-			
-			if let Ok(sys) = System::new_all() {
-				if let Some(process) = sys.process(Pid::from(mame_pid as usize)) {
-					process.kill();
-				}
-			}
+
+			stop_mame_process(mame_pid);
 
 			let _ = save_config(ui_weak.clone(), true, None, None, None);
 
@@ -7065,21 +7147,18 @@ fn start_ui() -> Result<(), slint::PlatformError> {
 
 	ui_weak = ui.as_weak();
 	ui.window().on_close_requested(move || {
-		// Stop MAME before the launcher exits, important if MAME was drawn inside the launcher.
-		let mame_pid = get_mame_pid(ui_weak.clone()).unwrap_or(0);
-		if mame_pid > 0 {
-			if let Ok(sys) = System::new_all() {
-				if let Some(process) = sys.process(Pid::from(mame_pid as usize)) {
-					process.kill();
-				}
-			}
-		}
-		mamecapture::stop();
-
 		end_mame(ui_weak.clone());
 
 		slint::CloseRequestResponse::HideWindow
 	});
 
-	ui.run()
+	let result = ui.run();
+
+	let mame_pid = ui.get_mame_pid() as u32;
+	if mame_pid > 0 {
+		stop_mame_process(mame_pid);
+	}
+	mamecapture::stop();
+
+	result
 }
