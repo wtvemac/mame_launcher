@@ -9,7 +9,7 @@ use super::buildio::{
 	BuildIODataCollation,
 	romio::ROMIO,
 	diskio::DiskIO,
-	flashdiskio::FlashdiskIO,
+	flashdiskio::{FlashdiskIO, FlashdiskLayout},
 	stream::BuildIOStream
 };
 
@@ -366,8 +366,8 @@ impl BuildMeta {
 		}
 	}
 
-	pub fn open_flashdisk(file_path: String, collation: Option<BuildIODataCollation>, calculate_checksums: bool) -> Result<BuildMeta, Box<dyn std::error::Error>>  {
-		match FlashdiskIO::open(file_path.clone(), collation) {
+	pub fn open_flashdisk(file_path: String, collation: Option<BuildIODataCollation>, flashdisk_layout: FlashdiskLayout, calculate_checksums: bool) -> Result<BuildMeta, Box<dyn std::error::Error>>  {
+		match FlashdiskIO::open_with_layout(file_path.clone(), collation, flashdisk_layout) {
 			Ok(srcf) => {
 				BuildMeta::new(srcf, Some(BuildMetaLayout::FlashdiskLayout), calculate_checksums, false)
 			},

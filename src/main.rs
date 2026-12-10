@@ -81,7 +81,7 @@ use wtv::{
 		BuildIODataCollation,
 		diskio::CompressedHunkDiskIO,
 		romio::ROMIO,
-		flashdiskio::FlashdiskIO
+		flashdiskio::{FlashdiskIO, FlashdiskLayout}
 	},
 	buildmeta::{
 		BuildMeta,
@@ -327,6 +327,9 @@ struct MachineSlotItem {
 }
 
 const MAME_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+const FLASHDISK_CFG_PORT_TAG: &str = "flashdisk_cfg";
+const FLASHDISK_CFG_USING_NAKED_NAND: u32 = 0x01;
 
 struct PendingConsoleText {
 	// (if this is from stderr (true/false), "line text")
@@ -1024,6 +1027,50 @@ fn get_disk_approms(config: &LauncherConfig, selected_machine: &MAMEMachineNode,
 	Ok(approms)
 }
 
+struct FlashdiskTarget {
+	file_name: &'static str,
+	value_prefix: &'static str,
+	size: u64,
+	layout: FlashdiskLayout
+}
+
+fn get_naked_nand_size(selected_machine: &MAMEMachineNode) -> Option<u64> {
+	for device_ref in selected_machine.device_ref.clone().unwrap_or(vec![]).iter() {
+		match device_ref.name.clone().unwrap_or("".to_string()).as_str() {
+			"toshiba_tc58v64bft" => return Some(8 * 1024 * 1024),
+			"samsung_k9f2808u0b" => return Some(16 * 1024 * 1024),
+			_ => {}
+		}
+	}
+
+	None
+}
+
+fn get_flashdisk_target(mame_directory_path: &String, selected_machine: &MAMEMachineNode) -> FlashdiskTarget {
+	let flashdisk_cfg = LauncherConfig::get_mame_configuration_value(mame_directory_path, selected_machine, FLASHDISK_CFG_PORT_TAG).unwrap_or(0);
+
+	if (flashdisk_cfg & FLASHDISK_CFG_USING_NAKED_NAND) != 0 {
+		if let Some(size) = get_naked_nand_size(selected_machine) {
+			return FlashdiskTarget {
+				file_name: "naked_flash0",
+				value_prefix: "nand",
+				size: size,
+				layout: FlashdiskLayout::NakedNand
+			};
+		}
+	}
+
+	FlashdiskTarget {
+		file_name: "mdoc_flash0",
+		value_prefix: "mdoc",
+		size: match get_flashdisk_size(selected_machine) {
+			Ok(flashdisk_size) => flashdisk_size as u64,
+			_ => DEFAULT_FLASHDISK_SIZE
+		},
+		layout: FlashdiskLayout::Mdoc
+	}
+}
+
 fn get_flashdisk_approms(config: &LauncherConfig, selected_machine: &MAMEMachineNode, selected_bootrom_index: usize) -> Result<Vec<VerifiableBuildItem>, Box<dyn std::error::Error>> {
 	let mut approms: Vec<VerifiableBuildItem> = vec![];
 
@@ -1048,17 +1095,16 @@ fn get_flashdisk_approms(config: &LauncherConfig, selected_machine: &MAMEMachine
 		build_info: None
 	};
 
+	let flashdisk_target = get_flashdisk_target(&mame_directory_path, selected_machine);
+
 	let file_path;
 	if selected_bootrom_index > 0 {
-		file_path = mame_directory_path.clone() + "/nvram/" + &selected_box + "_" + &selected_bootrom_index.to_string() + "/mdoc_flash0";
+		file_path = mame_directory_path.clone() + "/nvram/" + &selected_box + "_" + &selected_bootrom_index.to_string() + "/" + flashdisk_target.file_name;
 	} else {
-		file_path = mame_directory_path.clone() + "/nvram/" + &selected_box + "/mdoc_flash0";
+		file_path = mame_directory_path.clone() + "/nvram/" + &selected_box + "/" + flashdisk_target.file_name;
 	}
 
-	let flashdisk_size = match get_flashdisk_size(&selected_machine) {
-		Ok(flashdisk_size) => flashdisk_size as u64,
-		_ => DEFAULT_FLASHDISK_SIZE
-	};
+	let flashdisk_size = flashdisk_target.size;
 
 	let validate_build_image = config.persistent.mame_options.validate_build_image.unwrap_or(true);
 
@@ -1068,7 +1114,7 @@ fn get_flashdisk_approms(config: &LauncherConfig, selected_machine: &MAMEMachine
 			let _ = std::fs::remove_file(&file_path);
 			approm.build_storage_state = BuildStorageState::FileNotFound;
 		} else {
-			match BuildMeta::open_flashdisk(file_path, Some(BuildIODataCollation::Raw), validate_build_image) {
+			match BuildMeta::open_flashdisk(file_path, Some(BuildIODataCollation::Raw), flashdisk_target.layout, validate_build_image) {
 				Ok(build_meta) => {
 					let mut build_index = 0;
 					for buildinfo in build_meta.build_info.iter() {
@@ -1083,7 +1129,7 @@ fn get_flashdisk_approms(config: &LauncherConfig, selected_machine: &MAMEMachine
 						} else {
 							approm.hint = buildinfo.build_header.build_version.clone().to_string().into();
 						}
-						approm.value = ("mdoc[".to_owned() + &build_index.to_string() + "]").into();
+						approm.value = (flashdisk_target.value_prefix.to_owned() + "[" + &build_index.to_string() + "]").into();
 
 						if build_meta.build_count == 0 {
 							approm.build_storage_state = BuildStorageState::CantReadBuild;
@@ -3851,10 +3897,12 @@ fn import_disk_approm(selected_box: &String, file_path: &String, source_data: &m
 	Ok(())
 }
 
-fn import_flashdisk_approm(config: &LauncherConfig, selected_box: &String, selected_bootrom_index: usize, size: u64, source_data: &mut Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+fn import_flashdisk_approm(config: &LauncherConfig, selected_machine: &MAMEMachineNode, selected_box: &String, selected_bootrom_index: usize, source_data: &mut Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
 	let config_persistent_paths = config.persistent.paths.clone();
 	let mame_executable_path = Paths::resolve_mame_path(config_persistent_paths.mame_path.clone());
 	let mame_directory_path = LauncherConfig::get_parent(mame_executable_path).unwrap_or("".into());
+
+	let flashdisk_target = get_flashdisk_target(&mame_directory_path, selected_machine);
 
 	let disk_directory_path: String;
 	if selected_bootrom_index > 0 {
@@ -3863,12 +3911,12 @@ fn import_flashdisk_approm(config: &LauncherConfig, selected_box: &String, selec
 		disk_directory_path = mame_directory_path.clone() + "/nvram/" + &selected_box;
 	}
 
-	let disk_file_path = disk_directory_path.clone() + "/mdoc_flash0";
+	let disk_file_path = disk_directory_path.clone() + "/" + flashdisk_target.file_name;
 
 	let validate_build_image = config.persistent.mame_options.validate_build_image.unwrap_or(true);
 
 	if Path::new(&disk_file_path).exists() {
-		match BuildMeta::open_flashdisk(disk_file_path, Some(BuildIODataCollation::Raw), validate_build_image) {
+		match BuildMeta::open_flashdisk(disk_file_path, Some(BuildIODataCollation::Raw), flashdisk_target.layout, validate_build_image) {
 			Ok(mut buildmeta) => {
 				let _ = buildmeta.write_build(source_data);
 			},
@@ -3879,7 +3927,7 @@ fn import_flashdisk_approm(config: &LauncherConfig, selected_box: &String, selec
 	} else if disk_directory_path != "" && disk_file_path != "" {
 		match std::fs::create_dir_all(disk_directory_path) {
 			Ok(_) => {
-				match FlashdiskIO::create(disk_file_path, Some(BuildIODataCollation::Raw), size) {
+				match FlashdiskIO::create_with_layout(disk_file_path, Some(BuildIODataCollation::Raw), flashdisk_target.size, flashdisk_target.layout) {
 					Ok(io) => {
 						match BuildMeta::new(io, Some(BuildMetaLayout::FlashdiskLayout), validate_build_image, false) {
 							Ok(mut buildmeta) => {
@@ -4036,12 +4084,7 @@ fn import_approm(source_path: String, ui_weak: slint::Weak<MainWindow>, remove_s
 										.unwrap_or("".into());
 
 									if machine_name == *selected_box {
-										let flashdisk_size = match get_flashdisk_size(&machine) {
-											Ok(flashdisk_size) => flashdisk_size as u64,
-											_ => DEFAULT_FLASHDISK_SIZE
-										};
-
-										let _ = import_flashdisk_approm(&config, &selected_box, selected_bootrom_index, flashdisk_size, &mut source_data);
+										let _ = import_flashdisk_approm(&config, &machine, &selected_box, selected_bootrom_index, &mut source_data);
 									}
 								}
 							} else {

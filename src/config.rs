@@ -114,7 +114,31 @@ pub struct MAMEMachineNode {
 	pub slot: Option<Vec<MAMEMachineSlotNode>>,
 	pub device: Option<Vec<MAMEMachineDeviceNode>>,
 	pub disk: Option<Vec<MAMEMachineDiskNode>>,
-	pub feature: Option<Vec<MAMEMachineFeatureNode>>
+	pub feature: Option<Vec<MAMEMachineFeatureNode>>,
+	pub configuration: Option<Vec<MAMEMachineConfigurationNode>>
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize, Clone)]
+pub struct MAMEMachineConfigurationNode {
+	#[serde(rename = "@name")]
+    pub name: Option<String>,
+	#[serde(rename = "@tag")]
+    pub tag: Option<String>,
+	#[serde(rename = "@mask")]
+    pub mask: Option<u32>,
+	pub confsetting: Option<Vec<MAMEMachineConfSettingNode>>
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize, Clone)]
+pub struct MAMEMachineConfSettingNode {
+	#[serde(rename = "@name")]
+    pub name: Option<String>,
+	#[serde(rename = "@value")]
+    pub value: Option<u32>,
+	#[serde(rename = "@default")]
+    pub default: Option<String>
 }
 
 #[allow(dead_code)]
@@ -585,6 +609,69 @@ impl LauncherConfig {
 		} else {
 			Path::new(mame_directory).join(cfg_directory)
 		}
+	}
+
+	pub fn get_mame_configuration_value(mame_directory: &String, machine: &MAMEMachineNode, port_tag: &str) -> Option<u32> {
+		let machine_name = machine.name.clone()?;
+
+		let configuration = machine.configuration.clone().unwrap_or(vec![]).into_iter()
+			.find(|configuration| configuration.tag.as_deref() == Some(port_tag))?;
+
+		let mask = configuration.mask.unwrap_or(0);
+
+		let default_value = configuration.confsetting.clone().unwrap_or(vec![]).iter()
+			.find(|confsetting| confsetting.default.as_deref() == Some("yes"))
+			.and_then(|confsetting| confsetting.value)
+			.unwrap_or(0) & mask;
+
+		let cfg_file_path = LauncherConfig::get_mame_cfg_directory(mame_directory).join(machine_name.clone() + ".cfg");
+
+		let Ok(cfg_text) = fs::read_to_string(&cfg_file_path) else {
+			return Some(default_value);
+		};
+
+		let cfg_xml = cfg_text.strip_prefix('\u{feff}').unwrap_or(cfg_text.as_str());
+		let full_tag = ":".to_owned() + port_tag;
+		let mask_text = mask.to_string();
+		let default_text = default_value.to_string();
+
+		let mut reader = Reader::from_str(cfg_xml);
+		let mut in_system = false;
+		let mut in_input = false;
+
+		loop {
+			match reader.read_event() {
+				Ok(Event::Start(element)) if element.name().as_ref() == "system" => {
+					in_system = LauncherConfig::xml_attribute_is(&element, "name", &machine_name);
+				},
+
+				Ok(Event::End(element)) if element.name().as_ref() == "system" => in_system = false,
+				Ok(Event::Start(element)) if in_system && element.name().as_ref() == "input" => in_input = true,
+				Ok(Event::End(element)) if element.name().as_ref() == "input" => in_input = false,
+				Ok(Event::Start(element)) | Ok(Event::Empty(element)) if in_input && element.name().as_ref() == "port" => {
+					if LauncherConfig::xml_attribute_is(&element, "tag", &full_tag)
+						&& LauncherConfig::xml_attribute_is(&element, "type", "CONFIG")
+						&& LauncherConfig::xml_attribute_is(&element, "mask", &mask_text)
+						&& LauncherConfig::xml_attribute_is(&element, "defvalue", &default_text) {
+
+						let saved_value = element.attributes().flatten()
+							.find(|attribute| attribute.key.as_ref() == "value")
+							.and_then(|attribute| attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|value| value.to_string()))
+							.and_then(|value| value.parse::<u32>().ok());
+
+						if let Some(saved_value) = saved_value {
+							return Some(saved_value & mask);
+						}
+					}
+				},
+
+				Ok(Event::Eof) | Err(_) => break,
+
+				_ => {}
+			}
+		}
+
+		Some(default_value)
 	}
 
 	fn xml_attribute_is(element: &BytesStart, name: &str, value: &str) -> bool {

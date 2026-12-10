@@ -22,6 +22,18 @@ const ERASED_MARK: i16 = 0x3c69;
 
 const EMPTY_PAGE: u64 = 0xffffffff;
 
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum FlashdiskLayout {
+	// M-Systems DiskOnChip 2000
+	// The DOC checks ECC in hardware and MAME's mdoc always reports no error, so the ECC bytes are left as zero.
+	// MAME's hardware emulation keeps software a happy boy. Nothing for us to do.
+	Mdoc,
+	// Naked NAND (MAME's nandflash device) each 512-byte page is followed by its 16 spare bytes.
+	// The approm's naked NAND MTD checks a software ECC on every EDC read (3-byte Hamming ECC over 256 bytes)
+	// This needs to be correct to keep software a happy boy
+	NakedNand
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Copy, Clone, FromBytes, ToBytes)]
 #[packbytes(le)]
@@ -92,6 +104,7 @@ pub struct UserControlInformation {
 #[allow(dead_code)]
 pub struct FlashdiskIO {
 	file_path: String,
+	layout: FlashdiskLayout,
 	collation: BuildIODataCollation,
 	size: u64,
 	created: bool,
@@ -109,6 +122,134 @@ pub struct FlashdiskIO {
 }
 
 impl FlashdiskIO {
+	fn ecc_char_parity(value: u8) -> u8 {
+		((value.count_ones() & 1) ^ 1) as u8
+	}
+
+	fn ecc_create(data: &[u8]) -> [u8; 3] {
+		let mut line_parity = [0xffu8; 16];
+		for (index, &value) in data.iter().take(0x100).enumerate() {
+			for bit in 0..8 {
+				if (index >> bit) & 1 == 0 {
+					line_parity[2 * bit] ^= value;
+				} else {
+					line_parity[2 * bit + 1] ^= value;
+				}
+			}
+		}
+
+		let mut ecc = [0u8; 3];
+		for index in 0..16 {
+			if FlashdiskIO::ecc_char_parity(line_parity[index]) != 0 {
+				ecc[index >> 3] |= 1 << (index & 7);
+			}
+		}
+
+		let all_bytes = line_parity[0] ^ line_parity[1];
+		let mut column_parity = [1u8; 6];
+		for bit in 0..8 {
+			let value = (all_bytes >> bit) & 1;
+			for column in 0..3 {
+				if (bit >> column) & 1 == 0 {
+					column_parity[2 * column] ^= value;
+				} else {
+					column_parity[2 * column + 1] ^= value;
+				}
+			}
+		}
+
+		ecc[2] |= 3;
+		for index in 0..6 {
+			if column_parity[index] != 0 {
+				ecc[2] |= 4 << index;
+			}
+		}
+
+		ecc
+	}
+
+	fn usr_page_file_offset(&self, page_index: u64) -> u64 {
+		match self.layout {
+			FlashdiskLayout::Mdoc => page_index * USR_PAGE_SIZE,
+			FlashdiskLayout::NakedNand => page_index * (USR_PAGE_SIZE + SPR_PAGE_SIZE)
+		}
+	}
+
+	fn spr_page_file_offset(&self, page_index: u64) -> u64 {
+		match self.layout {
+			FlashdiskLayout::Mdoc => self.total_usr_size + (page_index * SPR_PAGE_SIZE),
+			FlashdiskLayout::NakedNand => (page_index * (USR_PAGE_SIZE + SPR_PAGE_SIZE)) + USR_PAGE_SIZE
+		}
+	}
+
+	fn page_ecc(&self, page_data: &[u8]) -> [u8; 6] {
+		match self.layout {
+			FlashdiskLayout::Mdoc => [0x00; 6],
+			FlashdiskLayout::NakedNand => {
+				let first_half = FlashdiskIO::ecc_create(&page_data[..0x100]);
+				let second_half = FlashdiskIO::ecc_create(&page_data[0x100..]);
+
+				[first_half[0], first_half[1], first_half[2], second_half[0], second_half[1], second_half[2]]
+			}
+		}
+	}
+
+	pub fn open_with_layout(file_path: String, collation: Option<BuildIODataCollation>, layout: FlashdiskLayout) -> Result<Box<dyn BuildIO>, Box<dyn std::error::Error>> {
+		let mut io = FlashdiskIO {
+			file_path: file_path.clone(),
+			layout: layout,
+			collation: collation.unwrap_or(BuildIODataCollation::Raw),
+			size: 0,
+			created: false,
+			file: OpenOptions::new().read(true).write(true).open(file_path.clone())?,
+			total_usr_size: 0,
+			total_spr_size: 0,
+			total_units: 0,
+			pages_per_unit: 0,
+			usr_page_offsets: vec![],
+			current_page_index: 0,
+			current_page_offset: 0,
+			cached_page_index: None,
+			current_page: vec![0xff; USR_PAGE_SIZE as usize],
+			pending_page_writes: BTreeMap::new()
+		};
+
+		io.size = io.file.metadata().unwrap().len();
+
+		let _= io.detect_mdoc_config();
+
+		let _ = io.enumerate_pages();
+
+		Ok(Box::new(io))
+	}
+
+	pub fn create_with_layout(file_path: String, collation: Option<BuildIODataCollation>, size: u64, layout: FlashdiskLayout) -> Result<Box<dyn BuildIO>, Box<dyn std::error::Error>> {
+		let mut io = FlashdiskIO {
+			file_path: file_path.clone(),
+			layout: layout,
+			collation: collation.unwrap_or(BuildIODataCollation::Raw),
+			size: size,
+			created: true,
+			file: OpenOptions::new().read(true).write(true).create(true).open(file_path.clone())?,
+			total_usr_size: 0,
+			total_spr_size: 0,
+			total_units: 0,
+			pages_per_unit: 0,
+			usr_page_offsets: vec![],
+			current_page_index: 0,
+			current_page_offset: 0,
+			cached_page_index: None,
+			current_page: vec![0xff; USR_PAGE_SIZE as usize],
+			pending_page_writes: BTreeMap::new()
+		};
+
+		let pages_per_unit = FlashdiskIO::calculate_pages_per_unit(size).unwrap_or(0);
+
+		let _ = io.set_mdoc_config(size, (size / USR_PAGE_SIZE) * SPR_PAGE_SIZE, pages_per_unit);
+
+		Ok(Box::new(io))
+	}
+
 	fn writable_page_count(&self) -> usize {
 		self.usr_page_offsets.len().saturating_sub((DISKINFO_UNITS * self.pages_per_unit) as usize)
 	}
@@ -244,20 +385,26 @@ impl FlashdiskIO {
 
 			let mut chain_index = 0;
 			while chain_index < self.total_units {
-				let unit_offset = physical_unit_index * (SPR_PAGE_SIZE * self.pages_per_unit);
-				let _ = self.file.seek(SeekFrom::Start(self.total_usr_size + unit_offset))?;
-				match UserControlInformation::read_packed(&mut self.file) {
+				// The unit control info spans the spare area of the unit's first 3 pages which aren't contiguous in a naked NAND file.
+				let mut uci_data = [0xffu8; (SPR_PAGE_SIZE * 3) as usize];
+				for (uci_page_index, uci_page_data) in uci_data.chunks_mut(SPR_PAGE_SIZE as usize).enumerate() {
+					let uci_page_spr_offset = self.spr_page_file_offset((physical_unit_index * self.pages_per_unit) + uci_page_index as u64);
+					let _ = self.file.seek(SeekFrom::Start(uci_page_spr_offset))?;
+					self.file.read_exact(uci_page_data)?;
+				}
+
+				match UserControlInformation::read_packed(&mut &uci_data[..]) {
 					Ok(uci) => {
 						if uci.erase.usr_erase_status == ERASED_MARK && uci.order.usr_virtual_unit_number > -1 {
 							let mut page_index = 0;
 							while page_index < self.pages_per_unit {
-								let page_offset = unit_offset + (page_index * SPR_PAGE_SIZE);
-								let _ = self.file.seek(SeekFrom::Start(self.total_usr_size + page_offset))?;
+								let page_spr_offset = self.spr_page_file_offset((physical_unit_index * self.pages_per_unit) + page_index);
+								let _ = self.file.seek(SeekFrom::Start(page_spr_offset))?;
 								match PageInformation::read_packed(&mut self.file) {
 									Ok(pi) => {
 										if pi.usr_data_status == WRITTEN_MARK {
 											let virtual_page_index = ((uci.order.usr_virtual_unit_number as u64 * self.pages_per_unit) + page_index) as usize;
-											let usr_page_offset = ((physical_unit_index * self.pages_per_unit) + page_index) * USR_PAGE_SIZE;
+											let usr_page_offset = self.usr_page_file_offset((physical_unit_index * self.pages_per_unit) + page_index);
 
 											if virtual_page_index < self.usr_page_offsets.iter().len() {
 												self.usr_page_offsets[virtual_page_index] = usr_page_offset;
@@ -297,57 +444,11 @@ impl BuildIO for FlashdiskIO {
 	}
 
 	fn open(file_path: String, collation: Option<BuildIODataCollation>) -> Result<Box<dyn BuildIO>, Box<dyn std::error::Error>> {
-		let mut io = FlashdiskIO {
-			file_path: file_path.clone(),
-			collation: collation.unwrap_or(BuildIODataCollation::Raw),
-			size: 0,
-			created: false,
-			file: OpenOptions::new().read(true).write(true).open(file_path.clone())?,
-			total_usr_size: 0,
-			total_spr_size: 0,
-			total_units: 0,
-			pages_per_unit: 0,
-			usr_page_offsets: vec![],
-			current_page_index: 0,
-			current_page_offset: 0,
-			cached_page_index: None,
-			current_page: vec![0xff; USR_PAGE_SIZE as usize],
-			pending_page_writes: BTreeMap::new()
-		};
-
-		io.size = io.file.metadata().unwrap().len();
-
-		let _= io.detect_mdoc_config();
-
-		let _ = io.enumerate_pages();
-
-		Ok(Box::new(io))
+		FlashdiskIO::open_with_layout(file_path, collation, FlashdiskLayout::Mdoc)
 	}
 
 	fn create(file_path: String, collation: Option<BuildIODataCollation>, size: u64) -> Result<Box<dyn BuildIO>, Box<dyn std::error::Error>> {
-		let mut io = FlashdiskIO {
-			file_path: file_path.clone(),
-			collation: collation.unwrap_or(BuildIODataCollation::Raw),
-			size: size,
-			created: true,
-			file: OpenOptions::new().read(true).write(true).create(true).open(file_path.clone())?,
-			total_usr_size: 0,
-			total_spr_size: 0,
-			total_units: 0,
-			pages_per_unit: 0,
-			usr_page_offsets: vec![],
-			current_page_index: 0,
-			current_page_offset: 0,
-			cached_page_index: None,
-			current_page: vec![0xff; USR_PAGE_SIZE as usize],
-			pending_page_writes: BTreeMap::new()
-		};
-
-		let pages_per_unit = FlashdiskIO::calculate_pages_per_unit(size).unwrap_or(0);
-
-		let _ = io.set_mdoc_config(size, (size / USR_PAGE_SIZE) * SPR_PAGE_SIZE, pages_per_unit);
-
-		Ok(Box::new(io))
+		FlashdiskIO::create_with_layout(file_path, collation, size, FlashdiskLayout::Mdoc)
 	}
 
 	fn seek(&mut self, pos: u64) -> Result<u64, Box<dyn std::error::Error>>  {
@@ -517,7 +618,7 @@ impl BuildIO for FlashdiskIO {
 							unit_written_to = true;
 
 							let page_info = PageInformation {
-								usr_ecc_data: [0x00; 6],
+								usr_ecc_data: self.page_ecc(&usr_data[start_index..end_index]),
 								usr_data_status: WRITTEN_MARK
 							}.to_le_bytes();
 
@@ -571,8 +672,22 @@ impl BuildIO for FlashdiskIO {
 				match File::create(&self.file_path) {
 					Ok(mut dstf) => {
 						let _ = dstf.seek(SeekFrom::Start(0));
-						let _ = dstf.write(&usr_data);
-						let _ = dstf.write(&spr_data);
+
+						match self.layout {
+							FlashdiskLayout::Mdoc => {
+								dstf.write_all(&usr_data)?;
+								dstf.write_all(&spr_data)?;
+							},
+							FlashdiskLayout::NakedNand => {
+								let mut nand_data = Vec::with_capacity(usr_data.len() + spr_data.len());
+								for (usr_page, spr_page) in usr_data.chunks(USR_PAGE_SIZE as usize).zip(spr_data.chunks(SPR_PAGE_SIZE as usize)) {
+									nand_data.extend_from_slice(usr_page);
+									nand_data.extend_from_slice(spr_page);
+								}
+
+								dstf.write_all(&nand_data)?;
+							}
+						}
 					},
 					Err(e) => {
 						return Err(e.into());
