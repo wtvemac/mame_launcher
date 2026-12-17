@@ -148,6 +148,8 @@ pub struct MAMEMachineBIOSSetNode {
     pub name: Option<String>,
 	#[serde(rename = "@description")]
     pub description: Option<String>,
+	#[serde(rename = "@default")]
+    pub default: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -183,6 +185,8 @@ pub struct MAMEMachineDeviceNode {
 pub struct MAMEMachineDiskNode {
 	#[serde(rename = "@name")]
     pub name: Option<String>,
+	#[serde(rename = "@bios")]
+    pub bios: Option<String>,
 	#[serde(rename = "@region")]
     pub region: Option<String>,
 	#[serde(rename = "@index")]

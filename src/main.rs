@@ -73,7 +73,7 @@ use {
 	accessibility_sys::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt}
 };
 
-use config::{DEFAULT_DNS0000_TARGET, LauncherConfig, MAMEMachineNode, MAMEOptions, NetworkOptions, Paths, PersistentConfig};
+use config::{DEFAULT_DNS0000_TARGET, LauncherConfig, MAMEMachineDiskNode, MAMEMachineNode, MAMEOptions, NetworkOptions, Paths, PersistentConfig};
 use netstack::NetworkStack;
 use wtv::{
 	buildio::{
@@ -967,6 +967,32 @@ fn populate_approms_from_disk_file(approms: &mut Vec<VerifiableBuildItem>, file_
 	Ok(())
 }
 
+fn get_preset_disk(selected_bootroms: &Option<HashMap<String, String>>, machine: &MAMEMachineNode) -> Option<MAMEMachineDiskNode> {
+	let disks = machine.disk.as_ref()?;
+	let machine_name = machine.name.clone().unwrap_or("".into());
+
+	let selected_bootrom = selected_bootroms
+		.as_ref()
+		.and_then(|bootroms| bootroms.get(&machine_name).cloned())
+		.unwrap_or("".into());
+	let mut bios_name = Regex::new(r"\.(o|bin)$").unwrap().replace_all(&selected_bootrom, "").to_string();
+
+	let biossets = machine.biosset.clone().unwrap_or(vec![]);
+	if !biossets.iter().any(|biosset| biosset.name.as_deref() == Some(bios_name.as_str())) {
+		bios_name = biossets
+			.iter()
+			.find(|biosset| biosset.default.as_deref() == Some("yes"))
+			.or(biossets.first())
+			.and_then(|biosset| biosset.name.clone())
+			.unwrap_or("".into());
+	}
+
+	disks
+		.iter()
+		.find(|disk| disk.bios.is_none() || disk.bios.as_deref() == Some(bios_name.as_str()))
+		.cloned()
+}
+
 fn get_disk_approms(config: &LauncherConfig, selected_machine: &MAMEMachineNode, selected_hdimg_path: String) -> Result<Vec<VerifiableBuildItem>, Box<dyn std::error::Error>> {
 	let mut approms: Vec<VerifiableBuildItem> = vec![];
 
@@ -985,9 +1011,9 @@ fn get_disk_approms(config: &LauncherConfig, selected_machine: &MAMEMachineNode,
 	let validate_build_image = config.persistent.mame_options.validate_build_image.unwrap_or(true);
 
 	if selected_machine.disk.iter().count() > 0 {
-		match selected_machine.disk.clone() {
-			Some(disks) => {
-				let disk_name = disks[0].name.clone().unwrap_or("".into());
+		match get_preset_disk(&config.persistent.mame_options.selected_bootroms, selected_machine) {
+			Some(disk) => {
+				let disk_name = disk.name.clone().unwrap_or("".into());
 				let disk_file = disk_name.clone() + ".chd";
 
 				let preset_img_path = mame_directory_path.clone() + "/roms/" + &selected_box + "/" + &disk_file;
@@ -2036,11 +2062,11 @@ fn populate_selected_box_approms(ui_weak: &slint::Weak<MainWindow>, config: &Lau
 	let available_approms;
 	if uses_disk_approms {
 		if selected_machine.disk.iter().count() > 0 {
-			match selected_machine.disk.clone() {
-				Some(disks) => {
-					let disk_name = disks[0].name.clone().unwrap_or("".into());
+			match get_preset_disk(&config.persistent.mame_options.selected_bootroms, selected_machine) {
+				Some(disk) => {
+					let disk_name = disk.name.clone().unwrap_or("".into());
 
-					if disks[0].modifiable.clone().unwrap_or("".into()) == "yes" {
+					if disk.modifiable.clone().unwrap_or("".into()) == "yes" {
 						can_choose_hdimg = true;
 					} else {
 						can_choose_hdimg = !Path::new(&(mame_directory_path.clone() + "/roms/" + &selected_box + "/" + &disk_name + ".chd")).exists();
@@ -3810,7 +3836,7 @@ fn import_msntv2_os(hdimg_path: &String, file_path: &String) -> Result<(), Box<d
 	let mut target_hdimg_path= (*hdimg_path).clone();
 
 	if hdimg_path == "" {
-		for machine in config.mame.machine.unwrap_or(vec![]).iter() {
+		for machine in config.mame.machine.clone().unwrap_or(vec![]).iter() {
 			let machine_name = 
 				machine.name
 				.clone()
@@ -3818,9 +3844,9 @@ fn import_msntv2_os(hdimg_path: &String, file_path: &String) -> Result<(), Box<d
 
 			if machine_name == "msntv2" {
 				if machine.disk.iter().count() > 0 {
-					match machine.disk.clone() {
-						Some(disks) => {
-							let disk_name = disks[0].name.clone().unwrap_or("".into());
+					match get_preset_disk(&config.persistent.mame_options.selected_bootroms, machine) {
+						Some(disk) => {
+							let disk_name = disk.name.clone().unwrap_or("".into());
 							let disk_file = disk_name.clone() + ".chd";
 
 							let config_persistent_paths = config.persistent.paths.clone();
@@ -4047,7 +4073,7 @@ fn import_approm(source_path: String, ui_weak: slint::Weak<MainWindow>, remove_s
 								if selected_hdimg_enabled && selected_hdimg_path != "" {
 									let _ = import_disk_approm(&selected_box, &selected_hdimg_path, &mut source_data, correct_checksums);
 								} else {
-									for machine in config.mame.machine.unwrap_or(vec![]).iter() {
+									for machine in config.mame.machine.clone().unwrap_or(vec![]).iter() {
 										let machine_name = 
 											machine.name
 											.clone()
@@ -4055,9 +4081,9 @@ fn import_approm(source_path: String, ui_weak: slint::Weak<MainWindow>, remove_s
 
 										if machine_name == *selected_box {
 											if machine.disk.iter().count() > 0 {
-												match machine.disk.clone() {
-													Some(disks) => {
-														let disk_name = disks[0].name.clone().unwrap_or("".into());
+												match get_preset_disk(&config.persistent.mame_options.selected_bootroms, machine) {
+													Some(disk) => {
+														let disk_name = disk.name.clone().unwrap_or("".into());
 														let disk_file = disk_name.clone() + ".chd";
 
 														let config_persistent_paths = config.persistent.paths.clone();
@@ -4424,7 +4450,7 @@ fn start_approm_select(ui_weak: slint::Weak<MainWindow>) -> Result<(), Box<dyn s
 						let _ = set_disk_selected_approm(&selected_box.clone(), &selected_hdimg_path, selected_index, validate_build_image);
 					}
 				} else {
-					for machine in config.mame.machine.unwrap_or(vec![]).iter() {
+					for machine in config.mame.machine.clone().unwrap_or(vec![]).iter() {
 						let machine_name = 
 							machine.name
 							.clone()
@@ -4432,9 +4458,9 @@ fn start_approm_select(ui_weak: slint::Weak<MainWindow>) -> Result<(), Box<dyn s
 
 						if machine_name == *selected_box {
 							if machine.disk.iter().count() > 0 {
-								match machine.disk.clone() {
-									Some(disks) => {
-										let disk_name = disks[0].name.clone().unwrap_or("".into());
+								match get_preset_disk(&config.persistent.mame_options.selected_bootroms, machine) {
+									Some(disk) => {
+										let disk_name = disk.name.clone().unwrap_or("".into());
 										let disk_file = disk_name.clone() + ".chd";
 
 										let config_persistent_paths = config.persistent.paths.clone();
@@ -4521,7 +4547,7 @@ fn start_approm_import(ui_weak: slint::Weak<MainWindow>) -> Result<(), Box<dyn s
 fn revert_box_disk(config: &LauncherConfig, machine: &MAMEMachineNode) -> bool {
 	let machine_name = machine.name.clone().unwrap_or("".into());
 
-	let disk_name = match machine.disk.as_ref().and_then(|disks| disks.first()) {
+	let disk_name = match get_preset_disk(&config.persistent.mame_options.selected_bootroms, machine) {
 		Some(disk) => {
 			disk.name.clone().unwrap_or("".into())
 		},
