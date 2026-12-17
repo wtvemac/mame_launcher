@@ -5447,7 +5447,7 @@ fn start_mame(ui_weak: slint::Weak<MainWindow>, drx: Receiver<String>) -> Result
 
 		let mut selected_bootrom = ui_mame.get_selected_bootrom().to_string();
 		if selected_bootrom != "" && selected_bootrom != "None" && selected_bootrom != "WinCE" {
-			selected_bootrom = Regex::new(r"\.o$").unwrap().replace_all(&selected_bootrom, "").to_string();
+			selected_bootrom = Regex::new(r"\.(o|bin)$").unwrap().replace_all(&selected_bootrom, "").to_string();
 
 			mame_command.arg("-bios").arg(selected_bootrom);
 		}
