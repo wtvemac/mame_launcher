@@ -632,7 +632,7 @@ fn get_bootroms(config: &LauncherConfig, selected_machine: &MAMEMachineNode) -> 
 						if selected_box == "msntv2" {
 							if build_meta.layout == BuildMetaLayout::MSNTV2BIOSLayout && build_meta.build_info[0].build_header.build_version > 0 {
 								bootrom.hint = build_meta.build_info[0].build_header.build_version.clone().to_string().into();
-								if bootrom.value.contains("emac") {
+								if bootrom.value.contains("emac") || bootrom.value.contains("zefie") {
 									bootrom.build_storage_type = BuildStorageType::MSNTV2BIOSBypassBuild;
 								} else {
 									bootrom.build_storage_type = BuildStorageType::MSNTV2BIOSBuild;
