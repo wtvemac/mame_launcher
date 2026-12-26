@@ -116,7 +116,7 @@ const APPROM2_FLASH_FILE_PREFIX: &'static str = "approm_flash";
 const APPROM3_FLASH_FILE_PREFIX: &'static str = "bank1_flash";
 const APPROM_HDIMG_PREFIX: &'static str = "hdimg";
 const ALLOW_APPROM2_FILES: bool = false;
-const DEFAULT_BOX_ORDER: [&'static str; 20] = [
+const DEFAULT_BOX_ORDER: [&'static str; 21] = [
 	"wtv1bf0",
 	"wtv1sony",
 	"wtv1phil",
@@ -136,7 +136,8 @@ const DEFAULT_BOX_ORDER: [&'static str; 20] = [
 	"wtv2ncl",
 	"wtv2esr",
 	"wtv2utv",
-	"wtv2uvd"
+	"wtv2uvd",
+	"wtv2hwd"
 ];
 const DEFAULT_FLASHDISK_SIZE: u64 = 8 * 1024 * 1024;
 const PUBLIC_TOUCHPP_ADDRESS: &'static str = "wtv.ooguy.com:1122";
@@ -165,7 +166,8 @@ const WTVPORT_BOXES: &[&str] = &[
 const WTVPORT_SLOT_NAME: &'static str = "wtvport1";
 const USB_BOXES: &[&str] = &[
 	"wtv2utv",
-	"wtv2uvd"
+	"wtv2uvd",
+	"wtv2hwd"
 ];
 const USB_ETHERNET_OPTIONS: &[&str] = &[
 	"adm8511"
@@ -874,7 +876,7 @@ fn get_flash_approms(config: &LauncherConfig, selected_machine: &MAMEMachineNode
 fn get_disk_collation(selected_box: &str) -> BuildIODataCollation {
 	match selected_box {
 		"msntv2" => BuildIODataCollation::Raw,
-		"wtv2utv" | "wtv2uvd" => BuildIODataCollation::ByteSwapped1632,
+		"wtv2utv" | "wtv2uvd" | "wtv2hwd" => BuildIODataCollation::ByteSwapped1632,
 		 _ => BuildIODataCollation::ByteSwapped16
 	}
 }
@@ -882,7 +884,7 @@ fn get_disk_collation(selected_box: &str) -> BuildIODataCollation {
 fn get_disk_layout(selected_box: &str) -> Option<BuildMetaLayout> {
 	match selected_box {
 		"msntv2" => None,
-		"wtv2utv" | "wtv2uvd" => Some(BuildMetaLayout::UTVDiskLayout),
+		"wtv2utv" | "wtv2uvd" | "wtv2hwd" => Some(BuildMetaLayout::UTVDiskLayout),
 		 _ => Some(BuildMetaLayout::LC2DiskLayout)
 	}
 }
@@ -3238,7 +3240,7 @@ fn populate_config(ui_weak: &slint::Weak<MainWindow>) -> Result<(), Box<dyn std:
 
 							if machine_id.box_name == *"tv2" {
 								icon_path = "ui/images/box-icons/msntv2".to_string();
-							} else if machine_id.box_name == *"utv" || machine_id.box_name == *"uvd" {
+							} else if machine_id.box_name == *"utv" || machine_id.box_name == *"uvd" || machine_id.box_name == *"hwd" {
 								icon_path = "ui/images/box-icons/utv".to_string();
 							} else if machine_id.box_name == *"wld" {
 								icon_path = "ui/images/box-icons/wld".to_string();
